@@ -117,32 +117,52 @@ controller 的簽章有兩種合法寫法，兩種還原出同一個人。原始
 
 ## 6. 解題方法
 
+Ethernaut 主控台用的是 **web3.js**，以下指令皆以 web3 寫法為準。建立本關實例較吃 gas，Get new instance 時若一直 revert，把 MetaMask 的 gas limit 手動調高（實測約需一千萬）。
+
 **Step 1：拿到鎖地址與原始簽章**
 
 ```javascript
+// 鎖（ECLocker）地址
 await contract.lockers(0)
 
-const evs = await contract.queryFilter(contract.filters.NewLock())
-console.log(evs[0].args.signature)   // 65 bytes = r(32) + s(32) + v(1)
+// 撈 NewLock 事件裡的簽章；RPC 一次最多查 10000 個區塊，所以只查最近一段
+const latest = await web3.eth.getBlockNumber()
+const evs = await contract.getPastEvents('NewLock', { fromBlock: latest - 9000, toBlock: 'latest' })
+evs[0].returnValues.signature
 ```
 
 **Step 2：拆出 r / s / v，算出變體**
 
-把 65 bytes 的簽章拆成：`r` = 前 32 bytes、`s` = 中間 32 bytes、`v` = 最後 1 byte（27 或 28）。接著：
+這關的簽章是 **96 bytes**，格式為 `r(32) + s(32) + v(32)`（v 放在最後一個 32-byte 字組，值為 27 或 28）——不是常見的 65-byte packed 格式。拆法：
 
-- `s′ = n − s`（n 為上面的 secp256k1 階）
-- `v′`：若原本是 27 就改 28，反之改 27
+- `r` = 前 32 bytes
+- `s` = 中間 32 bytes
+- `v` = 最後 32 bytes 的數值（27 或 28）
+
+接著算延展性變體：
+
+- `s′ = n − s`（n 為 secp256k1 的階）
+- `v′`：27 和 28 對調
 
 **Step 3：用變體把 controller 改成 address(0)**
 
-對那把 ECLocker 呼叫：
+目標是對**那把鎖**呼叫 `changeController(v′, r, s′, address(0))`。因為鎖合約不是主控台的 `contract` 物件，需自行構造 calldata（selector + v′ + r + s′ + address0，各補足 32 bytes），再用 `sendTransaction` 送給鎖地址：
 
+```javascript
+await web3.eth.sendTransaction({
+    from: player,
+    to: "鎖地址",
+    gas: 100000,
+    data: "0x<changeController 的 calldata>"
+})
 ```
-changeController(v′, r, s′, 0x0000000000000000000000000000000000000000)
-```
 
-這個變體通過 `ecrecover == controller`、又不在 `usedSignatures` 裡，所以驗證過關，controller 被設為 `address(0)`。
+`changeController(uint8,bytes32,bytes32,address)` 的 selector 是 `3e8cd570`。這個變體通過 `ecrecover == controller`、又不在 `usedSignatures` 裡，驗證過關，controller 被設為 `address(0)`。
 
-**驗證**：之後任何人給無效簽章呼叫 `open(...)` 都會成功（因為 controller 是 0）。達成「人人能開」的條件後，按 **Submit instance** 破關。
+**驗證與破關**：controller 變成 `address(0)` 後，因為 `ecrecover` 遇到無效簽章會回傳 0，任何人都能通過驗證開鎖——達成「人人能開」。按 **Submit instance** 破關。
+
+> **實作提醒：**
+> - MetaMask 可能顯示「likely to fail」，對這種手工 calldata / 跨合約呼叫常是誤判，按確認即可。
+> - `sendTransaction` 手動指定一個小的 `gas`（如 100000），避免 MetaMask 用超大上限去預扣、誤報餘額不足。
 
 > **對照本課程其他漏洞：** 這關的本質是攻擊者不需要私鑰，只靠「簽章延展性 + 防重放用錯 key」就冒用了 controller 的授權——屬於「攻擊轉向私鑰與簽章」這一類。
